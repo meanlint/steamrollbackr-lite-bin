@@ -1,0 +1,159 @@
+name: Update AUR (steamrollbackr-lite-bin)
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_aur_push:
+        description: 'Build, verify, and push to AUR even if version did not change'
+        required: false
+        type: boolean
+        default: false
+      allow_create_aur:
+        description: 'Allow creating a brand-new AUR repo if the package does not exist (unsafe if deleted by AUR)'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: update-aur-steamrollbackr-lite-bin
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify package still exists on AUR
+        if: inputs.allow_create_aur != true
+        env:
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+
+          pkg = "steamrollbackr-lite-bin"
+          url = f"https://aur.archlinux.org/rpc/v5/info?arg[]={pkg}"
+          req = urllib.request.Request(url, headers={"User-Agent": "steamrollbackr-lite-bin-aur-updater/1.0"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+
+          if data.get("resultcount", 0) < 1 or not data.get("results"):
+              print(
+                  f"::error::Package '{pkg}' was not found on AUR (it may have been deleted). "
+                  "Stopping to avoid auto-recreating a removed package. Pass allow_create_aur=true only for initial import.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          info = data["results"][0]
+          maintainer = info.get("Maintainer")
+          expected = os.environ.get("AUR_USERNAME", "").strip()
+          print(f"AUR package found: {info.get('Name')} {info.get('Version')} (Maintainer: {maintainer})")
+          if expected and maintainer != expected:
+              print(
+                  f"::error::AUR package maintainer is {maintainer!r}, expected {expected!r}. Refusing to push.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+
+      - name: Check upstream GitHub Releases
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/check_and_update.py
+
+      - name: Build, verify, and regenerate .SRCINFO in Arch Linux container
+        if: steps.check.outputs.updated == 'true' || inputs.force_aur_push == true
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              pacman -Sy --noconfirm --needed hicolor-icon-theme namcap
+              useradd -m builder
+              mkdir -p /tmp/build
+              cp /work/PKGBUILD /tmp/build/
+              chown -R builder:builder /tmp/build
+
+              su - builder -c "
+                set -euo pipefail
+                cd /tmp/build
+                makepkg --noconfirm
+                namcap PKGBUILD *.pkg.tar.* || true
+                makepkg --printsrcinfo > .SRCINFO
+              "
+
+              cp /tmp/build/.SRCINFO /work/.SRCINFO
+            '
+
+      - name: Commit updated PKGBUILD and .SRCINFO to GitHub
+        if: steps.check.outputs.updated == 'true' || inputs.force_aur_push == true
+        run: |
+          if [[ -n "$(git status --porcelain PKGBUILD .SRCINFO)" ]]; then
+            git config user.name "${{ secrets.AUR_USERNAME || 'github-actions[bot]' }}"
+            git config user.email "${{ secrets.AUR_EMAIL || 'github-actions[bot]@users.noreply.github.com' }}"
+            git add PKGBUILD .SRCINFO
+            git commit -m "Update to v${{ steps.check.outputs.pkgver }}-${{ steps.check.outputs.pkgrel }}"
+            git push
+          else
+            echo "No changes to commit to GitHub."
+          fi
+
+      - name: Push package files to AUR
+        if: steps.check.outputs.updated == 'true' || inputs.force_aur_push == true
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "Error: AUR_SSH_PRIVATE_KEY secret is not configured." >&2
+            exit 1
+          fi
+          if [[ -z "${AUR_USERNAME}" || -z "${AUR_EMAIL}" ]]; then
+            echo "Error: AUR_USERNAME and AUR_EMAIL secrets must be configured." >&2
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" | tr -d '\r' > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_aur -o IdentitiesOnly=yes"
+
+          git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/steamrollbackr-lite-bin.git /tmp/aur-repo
+          cp PKGBUILD .SRCINFO /tmp/aur-repo/
+
+          cd /tmp/aur-repo
+          git config user.name "${AUR_USERNAME}"
+          git config user.email "${AUR_EMAIL}"
+          git add PKGBUILD .SRCINFO
+
+          if [[ -n "$(git status --porcelain)" ]]; then
+            if git rev-parse --verify HEAD >/dev/null 2>&1; then
+              commit_msg="Update to v${{ steps.check.outputs.pkgver }}-${{ steps.check.outputs.pkgrel }}"
+            else
+              if [[ "${{ inputs.allow_create_aur }}" != "true" ]]; then
+                echo "::error::Cloned AUR repository is empty, refusing to recreate it without allow_create_aur=true." >&2
+                exit 1
+              fi
+              commit_msg="Initial import: steamrollbackr-lite-bin v${{ steps.check.outputs.pkgver }}-${{ steps.check.outputs.pkgrel }}"
+            fi
+            git commit -m "${commit_msg}"
+            git branch -M master
+            git push -u origin master
+          else
+            echo "AUR repository is already up to date."
+          fi
